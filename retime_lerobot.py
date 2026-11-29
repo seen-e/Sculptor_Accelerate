@@ -54,9 +54,12 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-from scipy.interpolate import CubicSpline, make_smoothing_spline
+from scipy.interpolate import CubicSpline, PPoly, make_smoothing_spline
 from scipy.ndimage import uniform_filter1d
 from retime_config import parse_config_args
+from retime_sparse import retime_episode_sparse, validate_fit_fps
+from retime_extrema import enrich_grid
+from retime_continuous import plan_continuous, ContinuousPlanningError
 
 POS = slice(0, 6)
 VEL = slice(14, 20)
@@ -70,6 +73,7 @@ ap.add_argument("--src", nargs="+", required=True, help="LeRobot dataset dir(s)"
 ap.add_argument("--out-root", default=None, help="default: <parent of src>_retime/")
 # --- retime_ep.py parameters (same defaults) ---
 ap.add_argument("--frame-step", type=float, default=3.0, help="max speedup outside protected windows")
+ap.add_argument("--fit-fps", type=float, default=-1, help="joint fitting sample FPS outside protection; images use source FPS; -1 uses legacy path")
 ap.add_argument("--vmax-deg", type=float, nargs=6, default=[63, 36, 90, 108, 162, 162])
 ap.add_argument("--amax-deg", type=float, nargs=6, default=[120, 60, 90, 96, 192, 192])
 ap.add_argument("--margin", type=float, default=0.98)
@@ -80,6 +84,13 @@ ap.add_argument("--pick-pressure", type=float, default=-30.0)
 ap.add_argument("--smooth-lam", type=float, default=1e-4)
 ap.add_argument("--blend", type=float, default=0.5)
 ap.add_argument("--subdiv", type=int, default=4)
+ap.add_argument("--grid-extrema", action="store_true", help="add final joint-angle turning points to the original subdivision grid")
+ap.add_argument("--no-grid-extrema", dest="grid_extrema", action="store_false", default=argparse.SUPPRESS,
+                help="disable angle-extremum grid enrichment, overriding YAML")
+ap.add_argument("--continuous-limits", action="store_true", help="hard continuous joint limits with forward feasible-side u bisection")
+ap.add_argument("--no-continuous-limits", dest="continuous_limits", action="store_false", default=argparse.SUPPRESS)
+ap.add_argument("--bisection-u-tol", type=float, default=1e-3,
+                help="stop continuous-limit bisection when consecutive trial u differ by less than this; 0 disables")
 # --- optional extra limits (all off unless given; without them the output is unchanged) ---
 ap.add_argument("--jmax-deg", type=float, nargs=6, default=None,
                 help="arm joint jerk limits, deg/s^3 (e.g. 1400 1200 1200 1800 1800 1800)")
@@ -103,6 +114,16 @@ ap.add_argument("--verify", type=int, default=2, help="episodes per dataset to p
 ap.add_argument("--overwrite", action="store_true")
 ap.add_argument("--no-plot", action="store_true", help="skip the per-episode plots/epXXX_retime.png")
 args = parse_config_args(ap, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config', 'config.yaml'))
+try:
+    validate_fit_fps(args.fit_fps)
+    if args.subdiv < 1:
+        raise ValueError('--subdiv must be at least 1')
+    if not np.isfinite(args.bisection_u_tol) or args.bisection_u_tol < 0:
+        raise ValueError('--bisection-u-tol must be finite and nonnegative')
+    if args.continuous_limits and (args.jmax_deg is not None or args.base_axy is not None or args.base_aw is not None):
+        raise ValueError('--continuous-limits currently supports six arm joints only; extra jerk/base limits are not supported')
+except ValueError as exc:
+    ap.error(str(exc))
 
 V = np.deg2rad(args.vmax_deg)
 A = np.deg2rad(args.amax_deg)
@@ -117,10 +138,16 @@ FPS = 30.0  # set per dataset in process(); workers get it via retime_episode's 
 def base_path(t, q):
     if args.smooth_lam <= 0:
         cs = CubicSpline(t, q)
-        return lambda s, nu=0: cs(s, nu)
+        f = lambda s, nu=0: cs(s, nu)
+        if args.grid_extrema or args.continuous_limits:
+            f.base_polys = [PPoly(cs.c[:, :, j], cs.x) for j in range(q.shape[1])]
+        return f
     sp = [make_smoothing_spline(t, q[:, j], lam=args.smooth_lam) for j in range(q.shape[1])]
     der = [[p, p.derivative(1), p.derivative(2)] for p in sp]
-    return lambda s, nu=0: np.stack([d[nu](s) for d in der], -1)
+    f = lambda s, nu=0: np.stack([d[nu](s) for d in der], -1)
+    if args.grid_extrema or args.continuous_limits:
+        f.base_polys = [PPoly.from_spline(p) for p in sp]
+    return f
 
 
 def stretch_path(base, t, q, fa, fb):
@@ -142,6 +169,9 @@ def stretch_path(base, t, q, fa, fb):
                 w = np.where(m, -(60 * r - 180 * r ** 2 + 120 * r ** 3) / L ** 2, 0.0)
             out = out + np.multiply.outer(w, d)
         return out
+    if args.grid_extrema or args.continuous_limits:
+        f.base_polys = base.base_polys
+        f.corrections = [(s0, sgn, L, d) for d, s0, sgn in ends]
     return f
 
 
@@ -373,6 +403,11 @@ def stretch_duration(s, x):
 def retime_stretch(cs, bp, t, fa, fb, fix_start, fix_end, fps):
     s = np.concatenate([np.linspace(t[k], t[k + 1], args.subdiv, endpoint=False) for k in range(fa, fb)]
                        + [[t[fb]]])
+    if args.grid_extrema:
+        s, cs.grid_audit = enrich_grid(cs, s)
+    if args.continuous_limits:
+        return plan_continuous(cs, s, V*args.margin, A*args.margin, args.frame_step, fix_start, fix_end, fps,
+                               args.bisection_u_tol)
     d1, d2, Vp, Ap = constraint_cols(cs, bp, s)
     jerk = JMAX is not None
 
@@ -485,10 +520,12 @@ def find_dwells(state, fps, protected):
     return np.where(keep)[0], runs
 
 
-def retime_episode(state, action, fps, plot_path=None, title=""):
+def retime_episode(state, action, fps, plot_path=None, title="", source_time_s=None):
     """One episode -> retimed rows. state (L, 30), action (L, 10), original timeline i / fps.
     EE hovers are cut first (find_dwells), then the remaining frames are retimed as in retime_ep.py.
     plot_path: also save the retime_ep.py-style figure (speedup, v/Vmax, a/Amax) there."""
+    if validate_fit_fps(args.fit_fps, fps):
+        return retime_episode_sparse(state, action, fps, globals(), source_time_s, plot_path, title)
     L_full = len(state)
     t_full = np.arange(L_full) / fps
     if L_full < 10:  # too short to plan: copy
@@ -527,6 +564,7 @@ def retime_episode(state, action, fps, plot_path=None, title=""):
 
     rows, src_t, sdots, kinds = [], [], [], []
     dense_v, dense_a, n_infeasible, n_jerk = [], [], 0, 0
+    extrema_audits, continuous_audits = [], []
     for si, (kind, fa, fb) in enumerate(stretches):
         has_prev, has_next = si > 0, si < len(stretches) - 1
         if kind == "prot":
@@ -538,6 +576,10 @@ def retime_episode(state, action, fps, plot_path=None, title=""):
         fix_e = has_next and stretches[si + 1][0] == "prot"
         cs = stretch_path(base, t, state_r[:, POS], fa, fb)
         s, x, u, M, c, nfb, njb = retime_stretch(cs, bp, t, fa, fb, fix_s, fix_e, fps)
+        if args.grid_extrema:
+            extrema_audits.append(dict(start_frame=int(fa), end_frame=int(fb), **cs.grid_audit))
+        if args.continuous_limits:
+            continuous_audits.append(dict(start_frame=int(fa), end_frame=int(fb), **cs.continuous_audit))
         n_infeasible += nfb
         n_jerk += njb
         ss, sdot, sdd, _ = sample_stretch(s, x, u, M, c, np.arange(M + 1) / fps)
@@ -613,6 +655,12 @@ def retime_episode(state, action, fps, plot_path=None, title=""):
         cut_state_vs_image_max_deg=float(np.rad2deg(np.abs(out[in_cut, :6] - state[orig[in_cut], :6]).max()))
         if in_cut.any() else 0.0,
         endpoint_error_rad=float(np.abs(out[-1, POS] - state[-1, POS]).max()))
+    if args.grid_extrema:
+        report['grid_extrema'] = dict(enabled=True, segments=extrema_audits,
+                                     added_points=sum(a['added_points'] for a in extrema_audits))
+    if args.continuous_limits:
+        report['continuous_limits'] = dict(enabled=True, ordinary_segments_passed=True, segments=continuous_audits,
+            note='Continuous checks cover ordinary segments including their endpoint sides; raw protected motion and joins need separate validation.')
     if plot_path:
         cut_times = [i / fps for i in np.where(np.diff(orig) > 1)[0] if kept_gap(orig[i], orig[i + 1], kept)]
         plot_episode(plot_path, title, np.arange(N) / fps, sdots, out[:, VEL], acc, prot, L_full / fps, cut_times,
@@ -821,6 +869,12 @@ def decode(path, frames, w, h):
 
 def process(src):
     src = os.path.abspath(src.rstrip("/"))
+    info = json.load(open(os.path.join(src, "meta", "info.json")))
+    fps = float(info['fps'])
+    try:
+        validate_fit_fps(args.fit_fps, fps)
+    except ValueError as exc:
+        ap.error(str(exc))
     name = os.path.basename(src)
     final = os.path.join(args.out_root or (os.path.dirname(src) + "_retime"), f"{name}_retime")
     if os.path.exists(final):
@@ -832,9 +886,8 @@ def process(src):
     if os.path.exists(dst):
         shutil.rmtree(dst)
     t_start = time.time()
-    info = json.load(open(os.path.join(src, "meta", "info.json")))
     assert info["codebase_version"].startswith("v3"), info["codebase_version"]
-    fps = int(info["fps"])
+    fps = int(fps) if fps.is_integer() else fps
     vkeys = [k for k, v in info["features"].items() if v["dtype"] == "video"]
     h, w = info["features"][vkeys[0]]["shape"][:2]
 
@@ -860,12 +913,25 @@ def process(src):
     with ProcessPoolExecutor(args.workers) as pool:
         futs = [pool.submit(retime_episode, state_all[r], action_all[r], float(fps),
                             None if args.no_plot else os.path.join(dst, "plots", f"ep{ei:03d}_retime.png"),
-                            f"{name} ep{ei}") for ei, _, r in ep_rows]
-        res = []
+                            f"{name} ep{ei}", data['timestamp'].to_numpy()[r]) for ei, _, r in ep_rows]
+        res, planning_failures = [], []
         for i, f in enumerate(futs):
-            res.append(f.result())
+            try:
+                res.append(f.result())
+            except ContinuousPlanningError as exc:
+                res.append(None)
+                planning_failures.append(dict(episode=ep_rows[i][0], error=str(exc), details=exc.details))
             if (i + 1) % 20 == 0 or i + 1 == len(futs):
                 print(f"  [{name}] retimed {i + 1}/{len(futs)}", flush=True)
+
+    if planning_failures:
+        os.makedirs(dst, exist_ok=True)
+        failure_path = os.path.join(dst, 'planning_failures.json')
+        with open(failure_path, 'w', encoding='utf-8') as f:
+            json.dump(dict(status='rejected', final_dataset_exported=False, params=vars(args),
+                           failures=planning_failures), f, indent=2, ensure_ascii=False)
+        raise RuntimeError(f'{len(planning_failures)} episodes failed continuous planning; '
+                           f'no final dataset exported. See {failure_path}')
 
     ep_ranges, video_jobs, g = [], [], 0
     for (ei, L, r), rr, (_, e) in zip(ep_rows, res, eps.iterrows()):
@@ -913,6 +979,17 @@ def process(src):
         path_speed=np.concatenate([rr["sdot"] for rr in res]),
         protected=np.concatenate([rr["protected"] for rr in res]),
         in_cut=np.concatenate([rr["in_cut"] for rr in res]))), os.path.join(dst, "frame_map.parquet"))
+
+    if validate_fit_fps(args.fit_fps, fps):
+        audit_dir = os.path.join(dst, 'fit_plans')
+        os.makedirs(audit_dir, exist_ok=True)
+        maps = []
+        for (ei, _, _), rr in zip(ep_rows, res):
+            sm = rr['sampling_map']
+            maps.append(pa.table(dict(episode_index=np.full(len(sm['fit_kept']), ei), **sm)))
+            with open(os.path.join(audit_dir, f'ep{ei:03d}.json'), 'w') as f:
+                json.dump(rr['fit_audit'], f, indent=2)
+        pq.write_table(pa.concat_tables(maps), os.path.join(dst, 'sampling_map.parquet'))
 
     with ThreadPoolExecutor(args.jobs) as pool:
         futs = [pool.submit(video_select, j["src"], j["dst"], j["frames"], fps, j["L"], w, h) for j in video_jobs]
@@ -1013,6 +1090,11 @@ def process(src):
     print(f"[{name}] {src_sec:.0f}s -> {out_sec:.0f}s (x{src_sec / out_sec:.2f}), {len(state_all)} -> {N} frames, "
           f"{report['seconds_compute']:.0f}s -> {dst}")
     print("  retimed peak |v|/V:", np.round(pv, 3), "  |a|/A:", np.round(pa_, 3))
+    if validate_fit_fps(args.fit_fps, fps):
+        failed = sum(not r['dense_effective_limits_passed'] for r in reps)
+        print(f"  sparse input {args.fit_fps:g} FPS, output {fps:g} FPS: "
+              f"{failed}/{len(reps)} episodes fail the report-only dense effective-limit check; "
+              "collision UNVERIFIED (geometry unavailable). See fit_plans/ and sampling_map.parquet.")
     if "output_fd_peak_j_util_retimed" in extra:
         print("  retimed rows peak |jerk|/Jmax (30 Hz fd):", np.round(extra["output_fd_peak_j_util_retimed"], 3),
               f"  jerk dead ends left: {extra['jerk_dead_ends']}")
